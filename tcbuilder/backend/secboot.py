@@ -439,11 +439,11 @@ def run_hab_signing_script(signing_dir, uboot_config_path, binman_output_dir,
 
     log.info("Bootloader container signed successfully.")
 
+    script_env = {"TDX_IMX_HAB_CST_SRK_FUSE": cst_args["srk_fuse"]}
     subprocess.check_output(["bash", "create_fuse_cmds.sh",
                              HAB_SIGNING_SUPPORTED_MACHINES[board].upper(),
-                             cst_args["srk_fuse"],
                              FUSE_CMD_TXT_NAME],
-                            text=True, stderr=subprocess.STDOUT)
+                            text=True, env=(os.environ | script_env), stderr=subprocess.STDOUT)
     # Change working directory back to the default one before leaving the function
     os.chdir("/workdir")
 
