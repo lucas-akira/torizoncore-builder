@@ -64,6 +64,7 @@ HAB_SIGNING_SUPPORTED_MACHINES = {
 }
 
 SECURE_BOOT_FILES_DIR = "/builder/tcbuilder/secure_boot_files"
+FUSE_TEMPLATES_DIR = f"{SECURE_BOOT_FILES_DIR}/fuse_templates"
 COPY_SIG_NODE_SCRIPT = "copy_signature_node_to_fdts.sh"
 UPDATE_FIT_CONFIGS_KEYNAME_SCRIPT = "update_fit_configs_keyname.sh"
 
@@ -442,7 +443,7 @@ def run_hab_signing_script(signing_dir, uboot_config_path, binman_output_dir,
     script_env = {"TDX_IMX_HAB_CST_SRK_FUSE": cst_args["srk_fuse"]}
     subprocess.check_output(["bash", "create_fuse_cmds.sh",
                              HAB_SIGNING_SUPPORTED_MACHINES[board].upper(),
-                             FUSE_CMD_TXT_NAME],
+                             FUSE_CMD_TXT_NAME, FUSE_TEMPLATES_DIR],
                             text=True, env=(os.environ | script_env), stderr=subprocess.STDOUT)
     # Change working directory back to the default one before leaving the function
     os.chdir("/workdir")
