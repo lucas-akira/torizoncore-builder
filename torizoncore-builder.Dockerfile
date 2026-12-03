@@ -254,6 +254,28 @@ RUN echo "Fetching U-Boot tools repository..." && \
     # Output available at /root/u-boot-tools.tar.bz2
 
 
+# Get imx-mkimage and build mkimage_imx8 (for Secure Boot support).
+FROM builder-base AS imx-mkimage-builder
+
+WORKDIR /root
+
+RUN echo "Fetching imx-mkimage repository..." && \
+    git clone https://github.com/nxp-imx/imx-mkimage.git -b lf-6.6.52_2.2.1 imx-mkimage-repo && \
+    cd imx-mkimage-repo && \
+    \
+    echo "Building mkimage_imx8..." && \
+    make bin && \
+    \
+    echo "Prepare output tarball..." && \
+    mkdir /root/imx-mkimage && \
+    \
+    mv iMX8DXL/ iMX8QM/ iMX8QX/ iMX8ULP/ iMX91 iMX93/ iMX94/ iMX95/ scripts/ Makefile mkimage_imx8 \
+       /root/imx-mkimage/ && \
+    cd /root && \
+    tar cjvf imx-mkimage.tar.bz2 imx-mkimage/
+    # Output available at /root/imx-mkimage.tar.bz2
+
+
 # Build the base image for TorizonCore Builder.
 FROM common-base AS tcbuilder-base
 
@@ -361,6 +383,10 @@ RUN --mount=type=bind,from=skopeo-builder,source=/root,target=/build/skopeo \
 # Install the u-boot-tools from our uboot-builder generated tarball.
 RUN --mount=type=bind,from=uboot-builder,source=/root,target=/build/uboot \
     tar xvf /build/uboot/u-boot-tools.tar.bz2 -C /
+
+# Install the imx-mkimage tool from our imx-mkimage-builder generated tarball.
+RUN --mount=type=bind,from=imx-mkimage-builder,source=/root,target=/build/imx-mkimage \
+    tar xvf /build/imx-mkimage/imx-mkimage.tar.bz2 -C /
 
 # Install Python requirements via pip; all of them are available as wheels, so no
 # compiler or Python development files are needed here.
