@@ -2,11 +2,13 @@
 Backend handling for secboot subcommand
 """
 
+import hashlib
 import logging
 import os
 import re
 import shutil
 import shlex
+import struct
 import subprocess
 
 from tcbuilder.backend import kernel
@@ -15,6 +17,8 @@ from tcbuilder.backend.common import \
      get_tezi_image_version, is_file_type_fit, is_tcb_container_64bit,
      set_output_ownership, FUSE_CMD_TXT_NAME)
 from tcbuilder.backend.initramfs import UnpackedInitramfs
+from tcbuilder.backend.kernelkey import \
+    (add_recovered_pubkey_to_dtb, read_verification_key, stage_recovered_key, DTB_MAGIC)
 from tcbuilder.backend.kernelfit import MKIMAGE_DTC_OPT, UBOOT_TOOLS_DIR, run_mkimage
 from tcbuilder.backend.ubootenv import get_env_filename, find_board
 from tcbuilder.backend.platform import SECBOOT_TECH_PER_MACHINE
@@ -78,8 +82,45 @@ AHAB_SIGNING_SUPPORTED_MACHINES = {
     "apalis-imx8": {
         "soc": "iMX8QM", "rev": "B0", "target": "flash_b0",
         "sgk_supp": "1", "csf_template": "ahabv1_template.csf",
+        # Where the U-Boot DTB is found in the input bootloader container, to carry its kernel
+        # key over when the user passes none (see find_uboot_dtb_in_ahab_image).
+        # Core ID mkimage_imx8 gives every AP image on QM B0, A53 or A72 alike (CORE_CA53,
+        # imx8qxb0.c); the cores differ only in the meta field of the image entry.
+        "ap_core_id": 4,
+        # soc.mak writes u-boot-hash.bin (u-boot.bin + head.hash) at 128 KiB into the AP image:
+        # dd if=u-boot-hash.bin of=u-boot-atf.bin bs=1K seek=128
+        "uboot_offset_in_ap": 0x20000,
     },
 }
+
+# AHAB container format v1, the one the Apalis iMX8 (i.MX8QM B0) boots from: header tag 0x87,
+# version field 0, 1 KiB container alignment. Values as written by imx-mkimage
+# (flash_header_v3_t and boot_img_t in src/imx8qxb0.c) and read by U-Boot
+# (include/imx_container.h). The v2 (PQC) format (tag 0x82, version field 2, 16 KiB alignment)
+# is not handled: the reader below refuses it, and supporting it would need its own constants.
+AHAB_V1_CONTAINER_TAG = 0x87                # imx-mkimage IVT_HEADER_TAG_B0
+AHAB_V1_CONTAINER_VERSION = 0               # U-Boot CONTAINER_HDR_VERSION
+AHAB_V1_CONTAINER_ALIGNMENT = 0x400         # imx-mkimage CONTAINER_ALIGNMENT
+# Only used to tell a v2 container apart in error messages
+AHAB_V2_CONTAINER_TAG = 0x82
+AHAB_V2_CONTAINER_VERSION = 2
+# version, length, tag, flags, sw_version, fuse_version, num_images, sig_blk_offset, reserved
+AHAB_V1_CONTAINER_HEADER = struct.Struct("<BHBIHBBHH")
+# offset (relative to the container header), size, load address, entry point, flags, meta,
+# hash (digest left-aligned in 64 bytes), IV
+AHAB_V1_IMAGE_ENTRY = struct.Struct("<IIQQII64s32s")
+AHAB_V1_IMAGE_TYPE_MASK = 0xf
+AHAB_V1_IMAGE_TYPE_EXECUTABLE = 0x3         # imx-mkimage IMG_TYPE_EXEC
+AHAB_V1_IMAGE_CORE_SHIFT = 4                # imx-mkimage BOOT_IMG_FLAGS_CORE_SHIFT
+AHAB_V1_IMAGE_CORE_MASK = 0xf
+# The hash type is read as U-Boot's loader reads it (AHAB_HASH_TYPE_MASK 0x700 in
+# arch/arm/mach-imx/imx8/ahab.c). imx-mkimage writes the encrypted flag as 0x400, inside that
+# field, so an encrypted image reads as an unknown hash type and is refused.
+AHAB_V1_IMAGE_HASH_SHIFT = 8
+AHAB_V1_IMAGE_HASH_MASK = 0x7
+AHAB_V1_IMAGE_HASH_TYPES = {0: "sha256", 1: "sha384", 2: "sha512"}
+
+FDT_HEADER_SIZE = 8                         # magic + totalsize, the part read here
 
 HAB_SIGNING_SUPPORTED_MACHINES = {
     "verdin-imx8mm": "imx8m",
@@ -787,11 +828,215 @@ def sign_bootloader_hab(kernel_key_dir, kernel_key_name, kernel_key_algo, cst_di
     subprocess.check_output(tarcmd, stderr=subprocess.STDOUT)
 
 
+def _find_ahab_ap_image(data, ap_core_id, image_name):
+    """Find the AP image entry of an AHAB boot container image (container format v1)
+
+    The containers are walked the way mkimage_imx8 lays them out: the first header is at the
+    start of the image, and each next one at the previous offset plus its length rounded up to
+    the container alignment (get_container_image_start_pos() in imx-mkimage). The offset of the
+    container holding the AP image is therefore never assumed: it depends on the SECO
+    container(s) in front of it.
+
+    :param data: Contents of the boot container image
+    :param ap_core_id: Core ID of the AP image entry
+    :param image_name: Name of the image, for error messages
+    :returns: Tuple (container offset, image entry), as unpacked by AHAB_V1_IMAGE_ENTRY
+    """
+
+    base = 0
+    while True:
+        if base + AHAB_V1_CONTAINER_HEADER.size > len(data):
+            raise InvalidDataError(
+                f"Reached the end of {image_name} without finding an AHAB container with an AP "
+                "image. Aborting.")
+
+        version, length, tag, _, _, _, num_images, _, _ = \
+            AHAB_V1_CONTAINER_HEADER.unpack_from(data, base)
+        if tag == AHAB_V2_CONTAINER_TAG and version == AHAB_V2_CONTAINER_VERSION:
+            raise InvalidDataError(
+                f"{image_name} has an AHAB container in format v2 at offset {base:#x}, which "
+                "TorizonCore Builder cannot read yet. Aborting.")
+        if (tag != AHAB_V1_CONTAINER_TAG or version != AHAB_V1_CONTAINER_VERSION or
+                num_images == 0 or length == 0):
+            raise InvalidDataError(
+                f"No valid AHAB container header at offset {base:#x} of {image_name} (tag "
+                f"{tag:#x}, version {version}, length {length:#x}, {num_images} images), and "
+                "no AP image found before it. Aborting.")
+
+        entries_start = base + AHAB_V1_CONTAINER_HEADER.size
+        if entries_start + num_images * AHAB_V1_IMAGE_ENTRY.size > len(data):
+            raise InvalidDataError(
+                f"The image array of the AHAB container at offset {base:#x} of {image_name} "
+                "goes past the end of the file. Aborting.")
+
+        for index in range(num_images):
+            entry = AHAB_V1_IMAGE_ENTRY.unpack_from(
+                data, entries_start + index * AHAB_V1_IMAGE_ENTRY.size)
+            flags = entry[4]
+            if (flags & AHAB_V1_IMAGE_TYPE_MASK == AHAB_V1_IMAGE_TYPE_EXECUTABLE and
+                    (flags >> AHAB_V1_IMAGE_CORE_SHIFT) & AHAB_V1_IMAGE_CORE_MASK == ap_core_id):
+                log.debug(f"Found the AP image in the AHAB container at offset {base:#x} of "
+                          f"{image_name} (image {index}, flags {flags:#x}).")
+                return base, entry
+
+        # Where mkimage_imx8 puts the next container
+        base += -(-length // AHAB_V1_CONTAINER_ALIGNMENT) * AHAB_V1_CONTAINER_ALIGNMENT
+
+
+def _ahab_ap_image_range(data, ap_core_id, image_name):
+    """Locate the AP image of an AHAB boot container image (format v1) and check its hash
+
+    :param data: Contents of the boot container image
+    :param ap_core_id: Core ID of the AP image entry
+    :param image_name: Name of the image, for error messages
+    :returns: Tuple (start, end) of the AP image in data
+    """
+
+    base, (offset, size, _, _, flags, _, digest, _) = \
+        _find_ahab_ap_image(data, ap_core_id, image_name)
+
+    ap_start = base + offset
+    ap_end = ap_start + size
+    if ap_end > len(data):
+        raise InvalidDataError(
+            f"The AP image of {image_name} goes past the end of the file. Aborting.")
+
+    hash_type = (flags >> AHAB_V1_IMAGE_HASH_SHIFT) & AHAB_V1_IMAGE_HASH_MASK
+    hash_name = AHAB_V1_IMAGE_HASH_TYPES.get(hash_type)
+    if hash_name is None:
+        raise InvalidDataError(
+            f"The AP image of {image_name} has an unsupported hash type ({hash_type}) or is "
+            "encrypted, so its U-Boot cannot be read. Aborting.")
+
+    # Confirms that the offset and size really describe the AP image.
+    calc = hashlib.new(hash_name, data[ap_start:ap_end]).digest()
+    if digest[:len(calc)] != calc:
+        raise InvalidDataError(
+            f"The AP image of {image_name} does not match the {hash_name} hash in its "
+            "container. Aborting.")
+
+    return ap_start, ap_end
+
+
+def find_uboot_dtb_in_ahab_image(image_path, uboot_nodtb_path, board):
+    """Read the U-Boot control DTB from the AP image of an AHAB boot container image
+
+    Only container format v1 is read (see AHAB_V1_CONTAINER_TAG); an image in another format
+    stops with an error. Support for one would go in the helpers this function calls.
+
+    The chain is: the container with the AP image (see _find_ahab_ap_image) -> the AP image,
+    whose offset and size are confirmed by its hash (_ahab_ap_image_range) -> u-boot-nodtb.bin
+    at the offset where soc.mak puts it in the AP image, compared with the copy in the signing
+    files -> the DTB right after it, sized by its own header. Nothing is found by searching for
+    a magic number, and the function stops with an error rather than guessing when any step
+    does not hold.
+
+    :param image_path: Path to the boot container image (imx-boot of the unpacked image)
+    :param uboot_nodtb_path: Path to the u-boot-nodtb.bin of the signing files
+    :param board: Name of the machine, a key of AHAB_SIGNING_SUPPORTED_MACHINES
+    :returns: The DTB blob
+    """
+
+    layout = AHAB_SIGNING_SUPPORTED_MACHINES[board]
+    image_name = os.path.basename(image_path)
+
+    with open(image_path, "rb") as image_file:
+        data = image_file.read()
+    with open(uboot_nodtb_path, "rb") as nodtb_file:
+        nodtb = nodtb_file.read()
+
+    ap_start, ap_end = _ahab_ap_image_range(data, layout["ap_core_id"], image_name)
+
+    # Also catches signing files and a bootloader that come from different builds.
+    uboot_start = ap_start + layout["uboot_offset_in_ap"]
+    if data[uboot_start:uboot_start + len(nodtb)] != nodtb:
+        raise InvalidDataError(
+            f"The U-Boot in {image_name} is not the {UBOOT_BIN_NODTB} of "
+            f"{DEFAULT_TCB_SIGNING_FILES_TARNAME}, so they do not come from the same build. "
+            "Aborting.")
+
+    dtb_start = uboot_start + len(nodtb)
+    dtb_header = data[dtb_start:dtb_start + FDT_HEADER_SIZE]
+    if len(dtb_header) < FDT_HEADER_SIZE or not dtb_header.startswith(DTB_MAGIC):
+        raise InvalidDataError(
+            f"No U-Boot DTB found after {UBOOT_BIN_NODTB} in {image_name}. Aborting.")
+
+    dtb_end = dtb_start + int.from_bytes(dtb_header[len(DTB_MAGIC):], "big")
+    if dtb_end > ap_end:
+        raise InvalidDataError(
+            f"The U-Boot DTB in {image_name} goes past the end of the AP image. Aborting.")
+
+    log.debug(f"Found the U-Boot DTB at offset {dtb_start:#x} of {image_name} "
+              f"({dtb_end - dtb_start} bytes).")
+    return data[dtb_start:dtb_end]
+
+
+def recover_kernel_key_from_ahab_image(image_path, uboot_nodtb_path, board, keys_dir):
+    """Recover the key that verifies the kernel from the bootloader of the image being signed
+
+    Used when the user passes no key of their own: the key is read from the U-Boot DTB inside
+    the input AHAB boot container. Like on K3, only an RSA key is read, and only the first one
+    under /signature.
+
+    :param image_path: Path to the boot container image (imx-boot of the unpacked image)
+    :param uboot_nodtb_path: Path to the u-boot-nodtb.bin of the signing files
+    :param board: Name of the machine, a key of AHAB_SIGNING_SUPPORTED_MACHINES
+    :param keys_dir: Path to the directory to write the recovered key to
+    :returns: Dictionary describing the key, with the certificate written to keys_dir
+    """
+
+    dtb = find_uboot_dtb_in_ahab_image(image_path, uboot_nodtb_path, board)
+
+    key = read_verification_key(dtb)
+    if not key:
+        raise InvalidArgumentError(
+            "Could not find the key that the bootloader of this image verifies the kernel "
+            "with, so there is nothing to carry over to the signed bootloader. Aborting.\n"
+            "Please pass --kernel-key (and --kernel-key-dir) to say which key to use.")
+
+    return stage_recovered_key(key, keys_dir)
+
+
+def prepare_ahab_uboot_dtb(soc_workdir, board, kernel_key_dir, kernel_key_name, kernel_key_algo):
+    """Write the U-Boot DTB of the signed bootloader, with the key that verifies the kernel
+
+    The DTB always starts as a copy of the one without a key shipped in the signing files, so
+    the result is the same as what the Yocto build produces. Without a key of the user's, the
+    one the input bootloader verifies the kernel with is carried over. It is read from the
+    bootloader of the unpacked image, never from the output of an earlier run, so running the
+    command twice gives the same result.
+
+    :param soc_workdir: Path to the imx-mkimage SoC work directory holding the signing files
+    :param board: Name of the machine, a key of AHAB_SIGNING_SUPPORTED_MACHINES
+    :param kernel_key_dir: Path to directory with the key to sign the kernel FIT image
+    :param kernel_key_name: Name of the provided kernel key; None to carry over the image's key
+    :param kernel_key_algo: Pair of hashing and crypto algorithms used to sign the kernel
+    """
+
+    recovered_key = None
+    if kernel_key_name is None:
+        tezi_dir = os.path.join(get_storage_dir(), "tezi")
+        kernel_key_dir = os.path.join(SECURE_BOOT_WORKDIR, "recovered_key")
+        os.makedirs(kernel_key_dir, exist_ok=True)
+        recovered_key = recover_kernel_key_from_ahab_image(
+            check_if_file_exists(BOOTLOADER_CONTAINER_NAME[board], tezi_dir),
+            check_if_file_exists(UBOOT_BIN_NODTB, soc_workdir), board, kernel_key_dir)
+
+    uboot_dtb = os.path.join(soc_workdir, UBOOT_DTB)
+    shutil.move(check_if_file_exists(UBOOT_DTB_NOKEYS, soc_workdir), uboot_dtb)
+
+    if recovered_key:
+        add_recovered_pubkey_to_dtb(uboot_dtb, recovered_key, kernel_key_dir)
+    else:
+        add_kernel_pubkey_to_dtb(uboot_dtb, kernel_key_dir, kernel_key_name, kernel_key_algo)
+
+
 def sign_bootloader_ahab(kernel_key_dir, kernel_key_name, kernel_key_algo, cst_dir, cst_args):
     """Sign bootloader container of an AHAB-compatible image in input_dir.
 
     :param kernel_key_dir: Path to directory with the key to sign the kernel FIT image
-    :param kernel_key_name: Name of the provided kernel key
+    :param kernel_key_name: Name of the provided kernel key; when None, the key already in the
+                            bootloader of the image is carried over
     :param kernel_key_algo: Pair of hashing and crypto algorithms used to sign the kernel
     :param cst_dir: Path to CST directory tree
     :param cst_args: Dictionary with CST parameters
@@ -800,15 +1045,7 @@ def sign_bootloader_ahab(kernel_key_dir, kernel_key_name, kernel_key_algo, cst_d
     board = sign_imx_setup("ahab", kernel_key_dir, kernel_key_name, cst_dir, cst_args)
     soc_workdir = os.path.join(SECURE_BOOT_WORKDIR, AHAB_SIGNING_SUPPORTED_MACHINES[board]["soc"])
 
-    if kernel_key_dir is None:
-        # TODO: Extract kernel FIT public key from existing bootloader container
-        raise TorizonCoreBuilderError("Can't recover existing kernel FIT public key yet.")
-
-    uboot_dtb = os.path.join(soc_workdir, UBOOT_DTB)
-    # Rename UBOOT_DTB_NOKEYS to UBOOT_DTB
-    shutil.move(check_if_file_exists(UBOOT_DTB_NOKEYS, soc_workdir), uboot_dtb)
-
-    add_kernel_pubkey_to_dtb(uboot_dtb, kernel_key_dir, kernel_key_name, kernel_key_algo)
+    prepare_ahab_uboot_dtb(soc_workdir, board, kernel_key_dir, kernel_key_name, kernel_key_algo)
 
     uboot_bin = os.path.join(soc_workdir, UBOOT_BIN_WITHDTB)
     # Create u-boot.bin from u-boot-nodtb.bin and u-boot.dtb
