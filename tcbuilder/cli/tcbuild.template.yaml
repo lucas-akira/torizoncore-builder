@@ -124,6 +124,31 @@ input:
          # >> kernel, respectively. If not set it defaults to the value given below.
          # - name: "prod"
          #   algo: "sha256,rsa2048"
+    # >> Sign bootloader for NXP SoCs supporting Advanced High Assurance Boot (AHAB)
+    # sign-bootloader-ahab:
+      # >> (REQUIRED) directory path with the CST directory pre-configured with
+      # >> keys, cerfiticates, SRK table and e-fuse hash binaries
+      # cst-dir: ./cst-3.4.1/
+      # >> (OPTIONAL) CST related options. If an option is not set,
+      # >> it will default to the values given below
+      # cst-args:
+        # crypto: "rsa"
+        # key-size: "2048"
+        # key-exp: "65537"
+        # dig-algo: "sha256"
+        # srk-index: "1"
+        # srk-table: "SRK_1_2_3_4_table.bin"
+        # srk-fuse: "SRK_1_2_3_4_fuse.bin"
+        # srk-no-ca-flag: false
+      # >> (REQUIRED) If the options below are provided, the public key used to verify
+      # >> the kernel FIT will be updated. These must be set if signing the kernel FIT
+      # >> with a new key.
+      # kernel-key-dir: ./kernel_keys/
+      # kernel-key:
+         # >> 'algo' corresponds to the hashing and crypto algorithms used to verify and sign the
+         # >> kernel, respectively. If not set it defaults to the value given below.
+         # - name: "prod"
+         #   algo: "sha256,rsa2048"
     # >> Sign bootloader for modules based on TI K3 SoCs
     # sign-bootloader-k3:
       # >> (REQUIRED) path to the PRIVATE key the bootloader components are signed with;

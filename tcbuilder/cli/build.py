@@ -304,13 +304,13 @@ def handle_kernel_customization(props):
         kernel_cli.kernel_set_custom_args(kernel_args=props["arguments"])
 
 
-def _handle_secboot_sign_bootloader_hab(sign_hab_props):
-    """Handle the secboot.sign-bootloader-hab section."""
+def _handle_secboot_sign_bootloader_imx(secboot_tech, sign_imx_props):
+    """Handle the secboot.sign-bootloader-hab/sign-bootloader-ahab section."""
 
-    cst_dir = sign_hab_props["cst-dir"]
-    cst_dict = sign_hab_props.get("cst-args", {})
-    kernel_key_dir = sign_hab_props.get("kernel-key-dir", None)
-    kernel_key_list = sign_hab_props.get("kernel-key", [])
+    cst_dir = sign_imx_props["cst-dir"]
+    cst_dict = sign_imx_props.get("cst-args", {})
+    kernel_key_dir = sign_imx_props.get("kernel-key-dir", None)
+    kernel_key_list = sign_imx_props.get("kernel-key", [])
     kernel_key = {}
 
     if not os.path.isdir(cst_dir):
@@ -323,7 +323,7 @@ def _handle_secboot_sign_bootloader_hab(sign_hab_props):
                 f"Directory \"{kernel_key_dir}\" does not exist: aborting.")
         if not kernel_key_list:
             raise InvalidArgumentError(
-                "sign-bootloader-hab: 'kernel-key-dir' was passed but 'kernel-key' was "
+                f"sign-bootloader-{secboot_tech}: 'kernel-key-dir' was passed but 'kernel-key' was "
                 "not provided. Aborting.")
 
     if kernel_key_list:
@@ -339,22 +339,33 @@ def _handle_secboot_sign_bootloader_hab(sign_hab_props):
                      f"defaulting to {secboot_cli.KERNEL_KEY_DEFAULT_ALGO}.")
 
     cst_args = {
-        "crypto": cst_dict.get("crypto", secboot_cli.CST_CRYPTO_TYPES[0]),
         "key_size": cst_dict.get("key-size", secboot_cli.CST_DEFAULT_KEY_SIZE),
         "key_exp": cst_dict.get("key-exp", secboot_cli.CST_DEFAULT_KEY_EXP),
-        "dig_algo": cst_dict.get("dig-algo", secboot_cli.CST_DIG_ALGO_TYPES[0]),
         "srk_index": cst_dict.get("srk-index", secboot_cli.CST_SRK_INDEXES[0]),
         "srk_table": cst_dict.get("srk-table", secboot_cli.CST_SRK_DEFAULT_TABLE),
         "srk_fuse": cst_dict.get("srk-fuse", secboot_cli.CST_SRK_DEFAULT_FUSE),
         "srk_no_ca": cst_dict.get("srk-no-ca-flag", False)
     }
 
-    secboot_be.sign_bootloader_hab(
-        kernel_key_dir=kernel_key_dir,
-        kernel_key_name=kernel_key.get("name"),
-        kernel_key_algo=kernel_key.get("algo", secboot_cli.KERNEL_KEY_DEFAULT_ALGO),
-        cst_dir=cst_dir,
-        cst_args=cst_args)
+    if secboot_tech == "hab":
+        cst_args["crypto"] = cst_dict.get("crypto", secboot_cli.HAB_CRYPTO_TYPES[0])
+        cst_args["dig_algo"] = cst_dict.get("dig-algo", secboot_cli.HAB_DIG_ALGO_TYPES[0])
+        secboot_be.sign_bootloader_hab(
+            kernel_key_dir=kernel_key_dir,
+            kernel_key_name=kernel_key.get("name"),
+            kernel_key_algo=kernel_key.get("algo", secboot_cli.KERNEL_KEY_DEFAULT_ALGO),
+            cst_dir=cst_dir,
+            cst_args=cst_args)
+
+    elif secboot_tech == "ahab":
+        cst_args["crypto"] = cst_dict.get("crypto", secboot_cli.AHAB_CRYPTO_TYPES[0])
+        cst_args["dig_algo"] = cst_dict.get("dig-algo", secboot_cli.AHAB_DIG_ALGO_TYPES[0])
+        secboot_be.sign_bootloader_ahab(
+            kernel_key_dir=kernel_key_dir,
+            kernel_key_name=kernel_key.get("name"),
+            kernel_key_algo=kernel_key.get("algo", secboot_cli.KERNEL_KEY_DEFAULT_ALGO),
+            cst_dir=cst_dir,
+            cst_args=cst_args)
 
     if kernel_key:
         log.info(f"Public key '{kernel_key['name']}' in {kernel_key_dir} will be used by "
@@ -520,7 +531,10 @@ def handle_secboot_customization(props):
                                "WIC/raw images. Aborting.")
 
     if "sign-bootloader-hab" in props:
-        _handle_secboot_sign_bootloader_hab(props["sign-bootloader-hab"])
+        _handle_secboot_sign_bootloader_imx("hab", props["sign-bootloader-hab"])
+
+    if "sign-bootloader-ahab" in props:
+        _handle_secboot_sign_bootloader_imx("ahab", props["sign-bootloader-ahab"])
 
     if "sign-bootloader-k3" in props:
         _handle_secboot_sign_bootloader_k3(props["sign-bootloader-k3"])

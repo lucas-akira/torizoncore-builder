@@ -316,10 +316,10 @@ properties:
       secboot:
         type: object
         description: "secure boot related configuration"
-        properties:
-          sign-bootloader-hab:
+        definitions:
+          sign-bootloader-imx:
             type: object
-            description: "bootloader signing configuration for NXP SoCs supporting HAB"
+            description: "bootloader signing configuration for NXP SoCs supporting HAB/AHAB"
             properties:
               cst-dir:
                 type: string
@@ -375,8 +375,13 @@ properties:
                   additionalProperties: false
             required:
               - cst-dir
-            # No extra props inside 'sign-bootloader-hab'
+            # No extra props inside 'sign-bootloader-hab'/'sign-bootloader-ahab'
             additionalProperties: false
+        properties:
+          sign-bootloader-hab:
+            $ref: '#/properties/customization/properties/secboot/definitions/sign-bootloader-imx'
+          sign-bootloader-ahab:
+            $ref: '#/properties/customization/properties/secboot/definitions/sign-bootloader-imx'
           sign-bootloader-k3:
             type: object
             description: "bootloader signing configuration for TI K3 based SoCs"
