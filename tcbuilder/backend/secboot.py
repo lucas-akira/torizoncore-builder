@@ -67,6 +67,7 @@ BOOTLOADER_CONTAINER_NAME = {
 # The family is only consulted on the HAB bootloader path, which has DTBs to copy the signature
 # node into; signing the kernel itself is the same work on every machine.
 KERNEL_SIGNING_SUPPORTED_MACHINES = {
+    "apalis-imx8": "imx8",
     "verdin-imx8mm": "imx8m",
     "verdin-imx8mp": "imx8m",
     "verdin-am62": "k3",

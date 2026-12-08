@@ -851,6 +851,7 @@ print('ok')
 @test "secboot sign-kernel: image with unsupported kernel format" {
     requires-supported-kernel-signing-machine
     requires-non-fit-kernel
+    requires-image-version "$DEFAULT_TEZI_IMAGE" "7.0.0"
 
     torizoncore-builder images --remove-storage unpack "${DEFAULT_TEZI_IMAGE}"
 
@@ -885,6 +886,7 @@ print('ok')
 
 @test "secboot sign-kernel: sign with test key" {
     requires-supported-kernel-signing-machine
+    requires-image-version "$DEFAULT_SIGNED_TEZI_IMAGE" "7.0.0"
     requires-signed-image
 
     torizoncore-builder images --remove-storage unpack "${DEFAULT_SIGNED_TEZI_IMAGE}"
