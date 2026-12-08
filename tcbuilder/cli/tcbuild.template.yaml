@@ -140,10 +140,11 @@ input:
         # srk-table: "SRK_1_2_3_4_table.bin"
         # srk-fuse: "SRK_1_2_3_4_fuse.bin"
         # srk-no-ca-flag: false
-      # >> (REQUIRED) If the options below are provided, the public key used to verify
-      # >> the kernel FIT will be updated. These must be set if signing the kernel FIT
-      # >> with a new key.
+      # >> (OPTIONAL) directory path with the key named below
       # kernel-key-dir: ./kernel_keys/
+      # >> (OPTIONAL) public key to embed in the bootloader, which the bootloader verifies
+      # >> the kernel FIT with. If not set, the key already in the image being signed is
+      # >> carried over.
       # kernel-key:
          # >> 'algo' corresponds to the hashing and crypto algorithms used to verify and sign the
          # >> kernel, respectively. If not set it defaults to the value given below.

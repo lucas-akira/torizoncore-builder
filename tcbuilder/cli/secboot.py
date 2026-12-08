@@ -99,11 +99,12 @@ def sign_bootloader_imx(
         log.info(f"Public key '{kernel_key_name}' in {kernel_key_dir} will be used by "
                  "the bootloader to verify the kernel signature.\n")
     else:
-        log.warning("The bootloader DTBs were NOT updated with a new public key.")
-        log.warning("If the kernel FIT image will be signed with a new key, please re-run the "
-                    "command with --kernel-key-dir and --kernel-key so the new kernel signature "
-                    "can be properly verified by the bootloader.")
-        log.warning("Otherwise, this message can be ignored.\n")
+        if secboot_tech == "hab":
+            log.warning("The bootloader DTBs were NOT updated with a new public key.")
+            log.warning("If the kernel FIT image will be signed with a new key, please re-run "
+                        "the command with --kernel-key-dir and --kernel-key so the new kernel "
+                        "signature can be properly verified by the bootloader.")
+            log.warning("Otherwise, this message can be ignored.\n")
 
     log.info("Bootloader in Torizon OS image signed successfully!")
 
@@ -445,14 +446,15 @@ def init_parser(subparsers):
     add_cst_arguments(subparser, "ahab")
 
     subparser.add_argument(
-        "--kernel-key", dest="kernel_key", required=True,
+        "--kernel-key", dest="kernel_key",
         help=("This switch causes the U-Boot DTB to be updated with the specified (PUBLIC) "
               "key before the bootloader is signed, so that the bootloader can verify the "
               "kernel. The string passed to the switch should have the form "
               "'name=<NAME>;algo=<ALGO>' where <NAME> is the key name and <ALGO> is a "
               "comma-separated pair of the hashing and crypto algorithms used to sign the "
               "kernel (e.g. 'name=prod;algo=sha256,rsa2048'). If <ALGO> is not provided, it "
-              f"defaults to '{KERNEL_KEY_DEFAULT_ALGO}'."))
+              f"defaults to '{KERNEL_KEY_DEFAULT_ALGO}'. If the switch itself is not "
+              "provided, the key already present in the image being signed is carried over."))
 
     subparser.add_argument(
         "--kernel-key-dir", dest="kernel_key_dir",

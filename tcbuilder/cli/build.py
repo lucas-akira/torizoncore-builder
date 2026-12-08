@@ -371,11 +371,12 @@ def _handle_secboot_sign_bootloader_imx(secboot_tech, sign_imx_props):
         log.info(f"Public key '{kernel_key['name']}' in {kernel_key_dir} will be used by "
                  "the bootloader to verify the kernel signature.")
     else:
-        log.warning("The bootloader DTBs were NOT updated with a new public key.")
-        log.warning("If the kernel FIT image will be signed with a new key, please set "
-                    "'kernel-key-dir' and 'kernel-key' and re-run the command so the new "
-                    "kernel signature can be properly verified by the bootloader.")
-        log.warning("Otherwise, this message can be ignored.")
+        if secboot_tech == "hab":
+            log.warning("The bootloader DTBs were NOT updated with a new public key.")
+            log.warning("If the kernel FIT image will be signed with a new key, please set "
+                        "'kernel-key-dir' and 'kernel-key' and re-run the command so the new "
+                        "kernel signature can be properly verified by the bootloader.")
+            log.warning("Otherwise, this message can be ignored.")
     print()
 
     log.info("Bootloader in Torizon OS image signed successfully!")
