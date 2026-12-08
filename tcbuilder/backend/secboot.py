@@ -28,7 +28,20 @@ log = logging.getLogger("torizon." + __name__)
 DEFAULT_TCB_SIGNING_FILES_TARNAME = "tcb_signing_files.tar.gz"
 
 SECURE_BOOT_WORKDIR = "/storage/secure_boot_workdir"
+
 UBOOT_DTB = "u-boot.dtb"
+UBOOT_DTB_NOKEYS = "u-boot.dtb-nokeys"
+UBOOT_BIN_NODTB = "u-boot-nodtb.bin"
+UBOOT_BIN_WITHDTB = "u-boot.bin"
+
+SIGNING_FILES_FW_DIR = "imx-boot-tools"
+IMX_MKIMAGE_DIR = "/imx-mkimage"
+IMX_MKIMAGE_HASH_TXT = "head.hash"
+IMX_MKIMAGE_REF_TXT = f"ref_{IMX_MKIMAGE_HASH_TXT}"
+AHAB_SIGN_SCRIPT = "mx8_sign.sh"
+
+FUSE_CMD_SCRIPT = "create_fuse_cmds.sh"
+
 KERNEL_FIT_FILENAME = kernel.OSTREE_KERNEL_FILENAME
 
 UBOOT_CONFIG_FILE = "uboot_config"
@@ -39,11 +52,13 @@ FLASH_BIN_SIGNING_DIR = "/storage/flash_bin_signing"
 SIGNED_BOOTLOADER_ARTIFACTS_DIR = "/storage/signed_bootloader_artifacts"
 
 FLASH_BIN = "flash.bin"
-ATF_BIN = "bl31*.bin"
+ATF_BIN_GLOB = "bl31*.bin"
+ATF_BIN = "bl31.bin"
 
 UBOOT_SPL_DDR_BINARY = "u-boot-spl-ddr.bin"
 UBOOT_DTB_BINARY = "u-boot.dtb.out"
 BOOTLOADER_CONTAINER_NAME = {
+    "apalis-imx8": "imx-boot",
     "verdin-imx8mm": "imx-boot",
     "verdin-imx8mp": "imx-boot",
 }
@@ -56,6 +71,13 @@ KERNEL_SIGNING_SUPPORTED_MACHINES = {
     "verdin-imx8mp": "imx8m",
     "verdin-am62": "k3",
     "verdin-am62p": "k3",
+}
+
+AHAB_SIGNING_SUPPORTED_MACHINES = {
+    "apalis-imx8": {
+        "soc": "iMX8QM", "rev": "B0", "target": "flash_b0",
+        "sgk_supp": "1", "csf_template": "ahabv1_template.csf",
+    },
 }
 
 HAB_SIGNING_SUPPORTED_MACHINES = {
@@ -136,45 +158,30 @@ def remove_dtb_node(dtb_file, node_path):
     raise InvalidDataError(f"Error when trying to read {node_path} in {dtb_file}. Aborting.")
 
 
-# pylint: disable-next=too-many-positional-arguments
-def update_dtb_public_key(dtbs_dir, dt_of_list, kernel_key_dir,
-                          kernel_key_name, kernel_key_algo, board):
-    """
-    Update U-Boot DTB with a new public key (in certificate format). Also remove any previous
-    signature nodes in them.
+def remove_signature_node_in_dtbs(dtbs_dir, dtb_list):
+    """Remove signature node for all DTBs in dtb_list
 
-    If applicable for the board, also update the DTBs listed in CONFIG_OF_LIST.
-
-    :param dtbs_dir: Path to directory with the the U-Boot DTB, U-Boot config file, and
-                     CONFIG_OF_LIST DTBs
-    :param dt_of_list: List of DTBs in CONFIG_OF_LIST
-    :param kernel_key_dir: Path to directory with the key/certificate used to sign the kernel
-    :param kernel_key_name: Name of the provided kernel key
-    :param kernel_key_algo: Pair of hashing and crypto algorithms used to sign the kernel
-    :param board: Name of the board compatible with the OS image
+    :param dtbs_dir: Path to directory with the DTBs
+    :param dt_of_list: List of DTB filenames (without the .dtb extension)
     """
 
-    uboot_dtb_path = check_if_file_exists(UBOOT_DTB, dtbs_dir)
-
-    # If a signature node is already present in U-Boot DTB, delete it
-    # before adding the public key
-    sig_removal_status = remove_dtb_node(uboot_dtb_path, "/signature")
-
-    if sig_removal_status == "FDT_ERR_NOTFOUND":
-        log.info("No previous signature node found in U-Boot DTB.")
-    else:
-        log.info("Removed previous signature node in U-Boot DTB.")
-
-    # Same for all CONFIG_OF_LIST DTBs (assumed to be in UBOOT_DTBS_DIR)
-    for dtb in dt_of_list:
+    for dtb in dtb_list:
         dtb += ".dtb"
-        sig_removal_status = remove_dtb_node(
-            check_if_file_exists(dtb, os.path.join(dtbs_dir, UBOOT_DTBS_DIR)), "/signature")
+        sig_removal_status = remove_dtb_node(check_if_file_exists(dtb, dtbs_dir), "/signature")
         if sig_removal_status == "FDT_ERR_NOTFOUND":
             log.info(f"No previous signature node found in {dtb}.")
         else:
             log.info(f"Removed previous signature node in {dtb}.")
 
+
+def add_kernel_pubkey_to_dtb(uboot_dtb_path, kernel_key_dir, kernel_key_name, kernel_key_algo):
+    """Add kernel public key (in certificate format) to U-Boot DTB
+
+    :param uboot_dtb_path: U-Boot DTB path
+    :param kernel_key_dir: Path to directory with the key/certificate used to sign the kernel
+    :param kernel_key_name: Name of the provided kernel key
+    :param kernel_key_algo: Pair of hashing and crypto algorithms used to sign the kernel
+    """
     try:
         # Check if mkimage is present in the environment
         mkimage_cmd = subprocess.check_output(
@@ -204,13 +211,8 @@ def update_dtb_public_key(dtbs_dir, dt_of_list, kernel_key_dir,
     log.debug("--------- END OF MKIMAGE OUTPUT ---------")
 
     pub_match = re.search(r"Public key written to '(.*)'", mkimage_output, re.IGNORECASE)
-
     if pub_match:
         log.info(f"Public key written to '{pub_match.group(1)}'")
-
-        if KERNEL_SIGNING_SUPPORTED_MACHINES[board] == "imx8m":
-            copy_sig_node_to_config_of_list(dtbs_dir, board)
-
     else:
         raise InvalidStateError("Could not confirm if mkimage correctly wrote the public key. "
                                 "of the kernel FIT image. Aborting.")
@@ -226,7 +228,7 @@ def assemble_flash_bin_with_binman(input_binaries_dir, dt_of_list, binman_output
 
     try:
         uboot_dtb_path = check_if_file_exists(UBOOT_DTB, input_binaries_dir)
-        atf_bin_path = check_if_file_exists(ATF_BIN, input_binaries_dir)
+        atf_bin_path = check_if_file_exists(ATF_BIN_GLOB, input_binaries_dir)
         log.info("Assembling bootloader container with binman")
 
         binman_extra_env = {"SOURCE_DATE_EPOCH": "0"}
@@ -271,6 +273,54 @@ def assemble_flash_bin_with_binman(input_binaries_dir, dt_of_list, binman_output
                                 "Run again with debug logs enabled.")
 
 
+def assemble_flash_bin_with_imx_mkimage(soc_makefile_dir, board):
+    """Assemble flash.bin (bootloader container) using imx-mkimage.
+
+    :param soc_makefile_dir: Path to imx-mkimage SoC work directory with the makefile
+    :param board: Name of the board compatible with the OS image
+    """
+
+    log.info("Assembling bootloader container with imx-mkimage")
+    args = AHAB_SIGNING_SUPPORTED_MACHINES[board]
+
+    make_cmd = ["make", f"SOC_DIR={args["soc"]}", "-C", soc_makefile_dir, "-f", "soc.mak",
+                f"SOC={args["soc"]}", f"REV={args["rev"]}", "dtbs=", args["target"]]
+
+    log.info(shlex.join(make_cmd))
+    try:
+        make_output = subprocess.check_output(make_cmd, text=True, stderr=subprocess.STDOUT)
+    except subprocess.CalledProcessError as exc:
+        raise TorizonCoreBuilderError(exc.output.strip()) from exc
+
+    log.info(make_output)
+
+    if os.path.isfile(os.path.join(soc_makefile_dir, FLASH_BIN)):
+        log.info(f"{FLASH_BIN} created successfully.")
+        print()
+    else:
+        raise InvalidStateError(f"imx-mkimage did not generate {FLASH_BIN}.\n"
+                                "Run again with debug logs enabled.")
+
+    mkimage_log = os.path.join(soc_makefile_dir, f"mkimage-{args["target"]}.log")
+    with open(mkimage_log, "w", encoding="utf-8") as log_fp:
+        log_fp.write(make_output)
+
+    mkimage_hash_txt = os.path.join(soc_makefile_dir, IMX_MKIMAGE_HASH_TXT)
+    mkimage_hash_ref = os.path.join(soc_makefile_dir, IMX_MKIMAGE_REF_TXT)
+    # Compare generated head.hash with the one included in the signing files tarball (ref_head.hash)
+    if os.path.isfile(mkimage_hash_ref):
+        with (open(mkimage_hash_txt, "r", encoding="utf-8") as txt_fp,
+              open(mkimage_hash_ref, "r", encoding="utf-8") as ref_fp):
+            txt = txt_fp.read().strip("\n")
+            ref = ref_fp.read().strip("\n")
+        log.info(f"New bootloader container was just assembled with imx-mkimage commit {txt}.")
+        log.info(f"Image bootloader container was first assembled with imx-mkimage commit {ref}.")
+        if ref != txt:
+            log.warning(f"The imx-mkimage version included in TorizonCore Builder ({txt})"
+                f"does not match the one used to first assembly the booloader ({ref}). "
+                "The resulting bootloader container layout may differ between versions.")
+
+
 # Based on function with the same name in imx-hab.bbclass in meta-toradex-security:
 # https://github.com/toradex/meta-toradex-security/blob/83493978ad6e5b4ffde529e929afec7f31a83364/classes/imx-hab.bbclass
 # pylint: disable-next=too-many-positional-arguments
@@ -290,7 +340,7 @@ def make_srk_cert_name(crypto, key_size, key_exp, dig_algo, srk_index, srk_no_ca
     castr = "ca" if srk_no_ca is False else "usr"
 
     if srk_index < 1 or srk_index > 4:
-        raise InvalidArgumentError("The SRK index must be in the range [1,4]. Aborting")
+        raise InvalidArgumentError("The SRK index must be in the range [1,4]. Aborting.")
     if crypto == "rsa":
         res = f"SRK{srk_index}_{dig_algo}_{key_size}_{key_exp}_v3_{castr}_crt.pem"
     elif crypto == "ecdsa":
@@ -441,12 +491,62 @@ def run_hab_signing_script(signing_dir, uboot_config_path, binman_output_dir,
     log.info("Bootloader container signed successfully.")
 
     script_env = {"TDX_IMX_HAB_CST_SRK_FUSE": cst_args["srk_fuse"]}
-    subprocess.check_output(["bash", "create_fuse_cmds.sh",
+    subprocess.check_output(["bash", FUSE_CMD_SCRIPT,
                              HAB_SIGNING_SUPPORTED_MACHINES[board].upper(),
                              FUSE_CMD_TXT_NAME, FUSE_TEMPLATES_DIR],
                             text=True, env=(os.environ | script_env), stderr=subprocess.STDOUT)
     # Change working directory back to the default one before leaving the function
     os.chdir("/workdir")
+
+
+def run_ahab_signing_script(soc_workdir, board, cst_dir, cst_args):
+    """Run the signing script for AHAB-compatible modules.
+
+    :param soc_workdir: Path to imx-mkimage SoC work directory
+    :param board: Name of the board compatible with the OS image
+    :param cst_dir: Path to CST directory tree
+    :param cst_args: Dictionary with CST parameters
+    """
+
+    shutil.copytree(SECURE_BOOT_FILES_DIR, soc_workdir, dirs_exist_ok=True)
+    board_args = AHAB_SIGNING_SUPPORTED_MACHINES[board]
+    sign_script = check_if_file_exists(AHAB_SIGN_SCRIPT, SECURE_BOOT_FILES_DIR)
+
+    try:
+        sign_extra_env = {
+            "TDX_IMX_HAB_CST_BIN": get_cst_bin(os.path.abspath(cst_dir)),
+            "TDX_IMX_HAB_CST_SRK": cst_args["srk_table"],
+            "TDX_IMX_HAB_CST_SRK_CERT": cst_args["srk_crt"],
+            "TDX_IMX_HAB_CST_SGK_CERT": cst_args["sgk_crt"],
+            "TDX_IMX_HAB_CST_SGK_SUPP": board_args["sgk_supp"],
+            "TDX_IMX_HAB_CST_TEMPLATE": board_args["csf_template"],
+            "UNSIGNED_IMAGE": os.path.join(soc_workdir, FLASH_BIN),
+            "LOG_MKIMAGE": os.path.join(soc_workdir, f"mkimage-{board_args["target"]}.log"),
+        }
+        sign_cmd = ["bash", sign_script, "-t", board_args["target"]]
+
+        log.info("Signing bootloader container with CST")
+
+        sign_print = (" ".join([f"{key}={val}" for key, val in sign_extra_env.items()]) + " " +
+                      shlex.join(sign_cmd))
+        print()
+        log.info(sign_print)
+        print()
+        sign_output = subprocess.check_output(sign_cmd, text=True,
+                                              env=(os.environ | sign_extra_env),
+                                              stderr=subprocess.STDOUT)
+        log.info(sign_output)
+
+    except subprocess.CalledProcessError as exc:
+        raise TorizonCoreBuilderError(exc.output.strip()) from exc
+
+    log.info("Bootloader container signed successfully.")
+
+    fuse_script = check_if_file_exists(FUSE_CMD_SCRIPT, soc_workdir)
+    script_env = {"TDX_IMX_HAB_CST_SRK_FUSE": cst_args["srk_fuse"]}
+    subprocess.check_output(["bash", fuse_script, board_args["soc"],
+                             os.path.join(soc_workdir, FUSE_CMD_TXT_NAME), FUSE_TEMPLATES_DIR],
+                            text=True, env=(os.environ | script_env), stderr=subprocess.STDOUT)
 
 
 def check_basic_signing_prerequisites():
@@ -473,11 +573,12 @@ def check_basic_signing_prerequisites():
     log.info("Found kernel in FIT format.")
 
 
-def check_unpacked_tezi_hab_signing_support():
+def check_unpacked_tezi_imx_signing_support(secboot_tech):
     """
-    Check if TorizonCore Builder can sign the HAB-compatible bootloader of the given
+    Check if TorizonCore Builder can sign the i.MX bootloader of the given
     Toradex Easy Installer image
 
+    :param secboot_tech: Secure Boot technology compatible with the image.
     :returns: The name of the machine compatible with the image
     """
 
@@ -493,22 +594,28 @@ def check_unpacked_tezi_hab_signing_support():
     board = find_board(env)
     log.info(f"Detected image for machine \"{board}\".")
 
-    if SECBOOT_TECH_PER_MACHINE.get(board) != "hab":
+    if SECBOOT_TECH_PER_MACHINE.get(board) != secboot_tech:
         raise InvalidStateError(
-            f"Hardware type \"{board}\" is not compatible with HAB. Aborting.")
+            f"Hardware type \"{board}\" is not compatible with {secboot_tech.upper()}. Aborting.")
 
-    if board not in HAB_SIGNING_SUPPORTED_MACHINES:
+    if secboot_tech == "hab":
+        supported_machines = HAB_SIGNING_SUPPORTED_MACHINES
+    elif secboot_tech == "ahab":
+        supported_machines = AHAB_SIGNING_SUPPORTED_MACHINES
+    else:
+        raise InvalidStateError(f"Unsupported Secure Boot technology: {secboot_tech}. Aborting.")
+
+    if board not in supported_machines:
         raise InvalidStateError(
             "TorizonCore Builder doesn't support signing the bootloader of images for "
-            f"\"{board}\". Aborting.\n"
-            f"Currently supported machines: {', '.join(HAB_SIGNING_SUPPORTED_MACHINES)}")
+            f"\"{board}\", which supports {secboot_tech.upper()}. Aborting.\n"
+            f"Currently supported machines: {', '.join(supported_machines)}")
 
     check_basic_signing_prerequisites()
-
     return board
 
 
-def check_cst_dir(abs_cst_dir, cst_args):
+def check_cst_dir(secboot_tech, abs_cst_dir, cst_args):
     """Check if the user-provided CST directory tree has the expected key/certificate files
 
     :param abs_cst_dir: Absolute path to CST directory tree
@@ -523,31 +630,37 @@ def check_cst_dir(abs_cst_dir, cst_args):
                                  cst_args["key_exp"], cst_args["dig_algo"],
                                  cst_args["srk_index"], cst_args["srk_no_ca"])
 
-    csf_crt = make_sub_cert_name("CSF",
-                                 cst_args["crypto"], cst_args["key_size"],
-                                 cst_args["key_exp"], cst_args["dig_algo"],
-                                 cst_args["srk_index"], cst_args["srk_no_ca"])
+    if secboot_tech == "hab":
+        cst_args["csf_crt"] = make_sub_cert_name("CSF",
+                                                 cst_args["crypto"], cst_args["key_size"],
+                                                 cst_args["key_exp"], cst_args["dig_algo"],
+                                                 cst_args["srk_index"], cst_args["srk_no_ca"])
+        cst_args["img_crt"] = make_sub_cert_name("IMG",
+                                                 cst_args["crypto"], cst_args["key_size"],
+                                                 cst_args["key_exp"], cst_args["dig_algo"],
+                                                 cst_args["srk_index"], cst_args["srk_no_ca"])
 
-    img_crt = make_sub_cert_name("IMG",
-                                 cst_args["crypto"], cst_args["key_size"],
-                                 cst_args["key_exp"], cst_args["dig_algo"],
-                                 cst_args["srk_index"], cst_args["srk_no_ca"])
+        cst_args["csf_crt"] = check_if_file_exists(cst_args["csf_crt"], cst_crts_dir)
+        cst_args["img_crt"] = check_if_file_exists(cst_args["img_crt"], cst_crts_dir)
 
-    # Add srk, csf and img filenames to cst_args dictionary after checking if they exist
+    if secboot_tech == "ahab":
+        cst_args["sgk_crt"] = make_sub_cert_name("SGK",
+                                                 cst_args["crypto"], cst_args["key_size"],
+                                                 cst_args["key_exp"], cst_args["dig_algo"],
+                                                 cst_args["srk_index"], cst_args["srk_no_ca"])
+        cst_args["sgk_crt"] = check_if_file_exists(cst_args["sgk_crt"], cst_crts_dir)
+
     cst_args["srk_crt"] = check_if_file_exists(srk_crt, cst_crts_dir)
-    cst_args["csf_crt"] = check_if_file_exists(csf_crt, cst_crts_dir)
-    cst_args["img_crt"] = check_if_file_exists(img_crt, cst_crts_dir)
-
     cst_args["srk_table"] = check_if_file_exists(cst_args["srk_table"], cst_crts_dir)
     cst_args["srk_fuse"] = check_if_file_exists(cst_args["srk_fuse"], cst_crts_dir)
 
 
-def sign_bootloader_hab(kernel_key_dir, kernel_key_name, kernel_key_algo, cst_dir, cst_args):
-    """Sign bootloader container of a HAB-compatible image in input_dir
+def sign_imx_setup(secboot_tech, kernel_key_dir, kernel_key_name, cst_dir, cst_args):
+    """Setup secure boot work directory for HAB/AHAB-compatible images.
 
+    :param secboot_tech: Secure Boot technology compatible with the image.
     :param kernel_key_dir: Path to directory with the key to sign the kernel FIT image
     :param kernel_key_name: Name of the provided kernel key
-    :param kernel_key_algo: Pair of hashing and crypto algorithms used to sign the kernel
     :param cst_dir: Path to CST directory tree
     :param cst_args: Dictionary with CST parameters
     """
@@ -556,7 +669,7 @@ def sign_bootloader_hab(kernel_key_dir, kernel_key_name, kernel_key_algo, cst_di
         check_if_file_exists(f"{kernel_key_name}.key", kernel_key_dir)
         check_if_file_exists(f"{kernel_key_name}.crt", kernel_key_dir)
 
-    board = check_unpacked_tezi_hab_signing_support()
+    board = check_unpacked_tezi_imx_signing_support(secboot_tech)
 
     # Using absolute path as the signing script will be executed relative from its own directory
     cst_dir = os.path.abspath(cst_dir)
@@ -572,7 +685,7 @@ def sign_bootloader_hab(kernel_key_dir, kernel_key_name, kernel_key_algo, cst_di
     log.info(f"- SRK fuse filename: {os.path.basename(cst_args['srk_fuse'])}")
     log.info(f"- SRK CA flag disabled: {'YES' if cst_args['srk_no_ca'] else 'NO'}")
 
-    check_cst_dir(cst_dir, cst_args)
+    check_cst_dir(secboot_tech, cst_dir, cst_args)
 
     storage_dir = get_storage_dir()
     tezi_dir = os.path.join(storage_dir, "tezi")
@@ -585,16 +698,38 @@ def sign_bootloader_hab(kernel_key_dir, kernel_key_name, kernel_key_algo, cst_di
         shutil.rmtree(SECURE_BOOT_WORKDIR)
 
     os.mkdir(SECURE_BOOT_WORKDIR)
+    untar_dst = SECURE_BOOT_WORKDIR
+
+    # For AHAB, extract the files in a directory named after the SoC as
+    # required to build the bootloader container with imx-mkimage.
+    if secboot_tech == "ahab":
+        untar_dst = os.path.join(SECURE_BOOT_WORKDIR, AHAB_SIGNING_SUPPORTED_MACHINES[board]["soc"])
+        os.mkdir(os.path.join(SECURE_BOOT_WORKDIR, untar_dst))
 
     tar_compress_options = get_tar_compress_program_options(signing_binaries_file)
     if signing_binaries_file.endswith(".tar") or tar_compress_options:
         tarcmd = [
             "tar",
             "-xf", signing_binaries_file,
-            "-C", SECURE_BOOT_WORKDIR,
+            "-C", untar_dst,
         ] + tar_compress_options
         log.debug(f"Running tar command: {shlex.join(tarcmd)}")
         subprocess.check_output(tarcmd, stderr=subprocess.STDOUT)
+
+    return board
+
+
+def sign_bootloader_hab(kernel_key_dir, kernel_key_name, kernel_key_algo, cst_dir, cst_args):
+    """Sign bootloader container of a HAB-compatible image in input_dir.
+
+    :param kernel_key_dir: Path to directory with the key to sign the kernel FIT image
+    :param kernel_key_name: Name of the provided kernel key
+    :param kernel_key_algo: Pair of hashing and crypto algorithms used to sign the kernel
+    :param cst_dir: Path to CST directory tree
+    :param cst_args: Dictionary with CST parameters
+    """
+
+    board = sign_imx_setup("hab", kernel_key_dir, kernel_key_name, cst_dir, cst_args)
 
     uboot_config_path = check_if_file_exists(UBOOT_CONFIG_FILE, SECURE_BOOT_WORKDIR)
     with open(uboot_config_path, "r", encoding="utf-8") as uboot_config_file:
@@ -606,8 +741,21 @@ def sign_bootloader_hab(kernel_key_dir, kernel_key_name, kernel_key_algo, cst_di
         raise InvalidStateError("U-Boot config file does not contain CONFIG_OF_LIST. Aborting.")
 
     if kernel_key_dir:
-        update_dtb_public_key(SECURE_BOOT_WORKDIR, dt_of_list,
-                              kernel_key_dir, kernel_key_name, kernel_key_algo, board)
+        uboot_dtb = check_if_file_exists(UBOOT_DTB, SECURE_BOOT_WORKDIR)
+        # If a signature node is already present in U-Boot DTB, delete it
+        # before adding the public key
+        sig_removal_status = remove_dtb_node(uboot_dtb, "/signature")
+        if sig_removal_status == "FDT_ERR_NOTFOUND":
+            log.info("No previous signature node found in U-Boot DTB.")
+        else:
+            log.info("Removed previous signature node in U-Boot DTB.")
+        # Same for all CONFIG_OF_LIST DTBs (assumed to be in UBOOT_DTBS_DIR)
+        dtb_of_path = os.path.join(SECURE_BOOT_WORKDIR, UBOOT_DTBS_DIR)
+        remove_signature_node_in_dtbs(dtb_of_path, dt_of_list)
+
+        add_kernel_pubkey_to_dtb(uboot_dtb, kernel_key_dir, kernel_key_name, kernel_key_algo)
+        if KERNEL_SIGNING_SUPPORTED_MACHINES[board] == "imx8m":
+            copy_sig_node_to_config_of_list(SECURE_BOOT_WORKDIR, board)
 
     assemble_flash_bin_with_binman(SECURE_BOOT_WORKDIR, dt_of_list, BINMAN_OUTPUT_DIR)
 
@@ -636,6 +784,76 @@ def sign_bootloader_hab(kernel_key_dir, kernel_key_name, kernel_key_algo, cst_di
         "."
     ]
     subprocess.check_output(tarcmd, stderr=subprocess.STDOUT)
+
+
+def sign_bootloader_ahab(kernel_key_dir, kernel_key_name, kernel_key_algo, cst_dir, cst_args):
+    """Sign bootloader container of an AHAB-compatible image in input_dir.
+
+    :param kernel_key_dir: Path to directory with the key to sign the kernel FIT image
+    :param kernel_key_name: Name of the provided kernel key
+    :param kernel_key_algo: Pair of hashing and crypto algorithms used to sign the kernel
+    :param cst_dir: Path to CST directory tree
+    :param cst_args: Dictionary with CST parameters
+    """
+
+    board = sign_imx_setup("ahab", kernel_key_dir, kernel_key_name, cst_dir, cst_args)
+    soc_workdir = os.path.join(SECURE_BOOT_WORKDIR, AHAB_SIGNING_SUPPORTED_MACHINES[board]["soc"])
+
+    if kernel_key_dir is None:
+        # TODO: Extract kernel FIT public key from existing bootloader container
+        raise TorizonCoreBuilderError("Can't recover existing kernel FIT public key yet.")
+
+    uboot_dtb = os.path.join(soc_workdir, UBOOT_DTB)
+    # Rename UBOOT_DTB_NOKEYS to UBOOT_DTB
+    shutil.move(check_if_file_exists(UBOOT_DTB_NOKEYS, soc_workdir), uboot_dtb)
+
+    add_kernel_pubkey_to_dtb(uboot_dtb, kernel_key_dir, kernel_key_name, kernel_key_algo)
+
+    uboot_bin = os.path.join(soc_workdir, UBOOT_BIN_WITHDTB)
+    # Create u-boot.bin from u-boot-nodtb.bin and u-boot.dtb
+    # cat u-boot-nodtb.bin u-boot.dtb > u-boot.bin
+    with (open(uboot_bin, "wb") as dst,
+          open(check_if_file_exists(UBOOT_BIN_NODTB, soc_workdir), "rb") as nodtb,
+          open(check_if_file_exists(UBOOT_DTB, soc_workdir), "rb") as dtb):
+        dst.write(nodtb.read())
+        dst.write(dtb.read())
+
+    # Rename bl31-*.bin to bl31.bin as required by imx-mkimage
+    shutil.move(check_if_file_exists(ATF_BIN_GLOB, soc_workdir),
+                os.path.join(soc_workdir, ATF_BIN))
+
+    fw_dir = os.path.join(soc_workdir, SIGNING_FILES_FW_DIR)
+    if not os.path.isdir(fw_dir):
+        raise FileContentMissing(f"Could not find {SIGNING_FILES_FW_DIR}/ in "
+                                 f"{DEFAULT_TCB_SIGNING_FILES_TARNAME}. Aborting.")
+    # Move firmware files to soc_workdir
+    shutil.copytree(fw_dir, soc_workdir, copy_function=shutil.move, dirs_exist_ok=True)
+    shutil.rmtree(fw_dir)
+
+    mkimage_hash_txt = os.path.join(soc_workdir, IMX_MKIMAGE_HASH_TXT)
+    mkimage_hash_ref = os.path.join(soc_workdir, IMX_MKIMAGE_REF_TXT)
+    # Rename Yocto build IMX_MKIMAGE_HASH_TXT to IMX_MKIMAGE_REF_TXT
+    if os.path.isfile(mkimage_hash_txt):
+        shutil.move(mkimage_hash_txt, mkimage_hash_ref)
+
+    # Merge imx-mkimage directory tree into SECURE_BOOT_WORKDIR
+    shutil.copytree(IMX_MKIMAGE_DIR, SECURE_BOOT_WORKDIR, dirs_exist_ok=True)
+
+    assemble_flash_bin_with_imx_mkimage(soc_workdir, board)
+
+    run_ahab_signing_script(soc_workdir,  board, cst_dir, cst_args)
+
+    # Copy resulting bootloader container binary with the correct filename and fusing instructions
+    # text file to SIGNED_BOOTLOADER_ARTIFACTS_DIR
+    if os.path.isdir(SIGNED_BOOTLOADER_ARTIFACTS_DIR):
+        shutil.rmtree(SIGNED_BOOTLOADER_ARTIFACTS_DIR)
+
+    os.mkdir(SIGNED_BOOTLOADER_ARTIFACTS_DIR)
+
+    shutil.copy2(os.path.join(soc_workdir, f"{FLASH_BIN}-signed"),
+                 os.path.join(SIGNED_BOOTLOADER_ARTIFACTS_DIR, BOOTLOADER_CONTAINER_NAME[board]))
+    shutil.copy2(os.path.join(soc_workdir, FUSE_CMD_TXT_NAME),
+                 SIGNED_BOOTLOADER_ARTIFACTS_DIR)
 
 
 def check_unpacked_tezi_kernel_signing_support():
