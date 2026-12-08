@@ -68,7 +68,7 @@ setup_file() {
 @test "secboot: check help output" {
     run torizoncore-builder secboot --help
     assert_success
-    assert_output --partial '{sign-bootloader-hab,sign-bootloader-k3,sign-kernel}'
+    assert_output --partial '{sign-bootloader-hab,sign-bootloader-ahab,sign-bootloader-k3,sign-kernel}'
 }
 
 @test "secboot sign-bootloader-hab: check help output" {

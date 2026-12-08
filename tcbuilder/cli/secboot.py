@@ -16,9 +16,14 @@ from tcbuilder.errors import InvalidArgumentError, PathNotExistError
 
 log = logging.getLogger("torizon." + __name__)
 
-# Constants related to HAB signing:
-CST_CRYPTO_TYPES = ("rsa", "ecdsa")
-CST_DIG_ALGO_TYPES = ["sha256"]
+# Constants related to HABv4 signing:
+HAB_CRYPTO_TYPES = ("rsa", "ecdsa")
+HAB_DIG_ALGO_TYPES = ["sha256"]
+
+# Constants related to AHAB signing:
+AHAB_CRYPTO_TYPES = ("rsa", "ecdsa")
+AHAB_DIG_ALGO_TYPES = ["sha256", "sha384", "sha512"]
+
 CST_DEFAULT_KEY_SIZE = "2048"
 CST_DEFAULT_KEY_EXP = "65537"
 CST_SRK_INDEXES = ("1", "2", "3", "4")
@@ -33,12 +38,12 @@ KERNEL_KEY_DEFAULT_ALGO = "sha256,rsa2048"
 
 
 # pylint: disable-next=too-many-arguments
-def sign_bootloader_hab(
+def sign_bootloader_imx(
         *,
-        cst_dir, cst_crypto, cst_key_size, cst_key_exp, cst_dig_algo,
+        secboot_tech, cst_dir, cst_crypto, cst_key_size, cst_key_exp, cst_dig_algo,
         cst_srk_index, cst_srk_table, cst_srk_fuse, cst_srk_no_ca,
         kernel_key, kernel_key_dir=None):
-    """Execute the work of the "sign-bootloader-hab" command."""
+    """Execute the work of the "sign-bootloader-hab" and "sign-bootloader-ahab" commands."""
 
     images_unpack_executed()
     fail_on_raw_image("Secboot commands are not supported for WIC/raw images. Aborting.")
@@ -71,13 +76,24 @@ def sign_bootloader_hab(
         "srk_no_ca": cst_srk_no_ca
     }
 
-    secboot.sign_bootloader_hab(
-        kernel_key_dir=kernel_key_dir,
-        kernel_key_name=kernel_key_name,
-        kernel_key_algo=kernel_key_algo,
-        cst_dir=cst_dir,
-        cst_args=cst_args
-    )
+    if secboot_tech == "hab":
+        secboot.sign_bootloader_hab(
+            kernel_key_dir=kernel_key_dir,
+            kernel_key_name=kernel_key_name,
+            kernel_key_algo=kernel_key_algo,
+            cst_dir=cst_dir,
+            cst_args=cst_args
+        )
+    elif secboot_tech == "ahab":
+        secboot.sign_bootloader_ahab(
+            kernel_key_dir=kernel_key_dir,
+            kernel_key_name=kernel_key_name,
+            kernel_key_algo=kernel_key_algo,
+            cst_dir=cst_dir,
+            cst_args=cst_args
+        )
+    else:
+        raise InvalidArgumentError("Unsupported Secure Boot technology. Aborting.")
 
     if kernel_key_dir:
         log.info(f"Public key '{kernel_key_name}' in {kernel_key_dir} will be used by "
@@ -95,7 +111,26 @@ def sign_bootloader_hab(
 def do_sign_bootloader_hab(args):
     """Get the arguments of the sign-bootloader-hab command from the CLI parser."""
 
-    sign_bootloader_hab(
+    sign_bootloader_imx(
+        secboot_tech="hab",
+        cst_dir=args.cst_dir,
+        cst_crypto=args.cst_crypto,
+        cst_key_size=args.cst_key_size,
+        cst_key_exp=args.cst_key_exp,
+        cst_dig_algo=args.cst_dig_algo,
+        cst_srk_index=args.cst_srk_index,
+        cst_srk_table=args.cst_srk_table,
+        cst_srk_fuse=args.cst_srk_fuse,
+        cst_srk_no_ca=args.cst_srk_no_ca,
+        kernel_key=args.kernel_key,
+        kernel_key_dir=args.kernel_key_dir)
+
+
+def do_sign_bootloader_ahab(args):
+    """Get the arguments of the sign-bootloader-ahab command from the CLI parser."""
+
+    sign_bootloader_imx(
+        secboot_tech="ahab",
         cst_dir=args.cst_dir,
         cst_crypto=args.cst_crypto,
         cst_key_size=args.cst_key_size,
@@ -278,30 +313,17 @@ def do_sign_kernel(args):
         ostree_key_dir=args.ostree_key_dir)
 
 
-def init_parser(subparsers):
-    """Initialize argument parser."""
+def add_cst_arguments(subparser, secboot_tech):
+    """Add the NXP Code Signing Tool setup arguments."""
 
-    parser = subparsers.add_parser(
-        "secboot",
-        help=("Sign different components of an unpacked Torizon OS image in "
-              "Toradex Easy Installer format."),
-        allow_abbrev=False)
-
-    subparsers = parser.add_subparsers(title='Commands', required=True, dest='cmd')
-
-    # secboot sign-bootloader-hab
-    subparser = subparsers.add_parser(
-        "sign-bootloader-hab",
-        help="Sign bootloader components for images targeting devices based on NXP HAB.",
-        description=(
-            "Sign bootloader components (SPL, DDR Firmware, U-Boot FIT image) for i.MX-based "
-            "modules compatible with HAB. The signing is performed using the Code Signing Tool "
-            "(CST) from NXP. The CST directory is specified with the --cst-dir argument. Keys "
-            "and certificates (in PEM format, with the .pem extension), SRK table and E-fuse "
-            "hash binaries have to be generated beforehand by following the NXP documentation."
-        ),
-        epilog=("Currently supported machines: "
-                f"{', '.join(secboot.HAB_SIGNING_SUPPORTED_MACHINES)}"))
+    if secboot_tech == "hab":
+        key_options = HAB_CRYPTO_TYPES
+        dig_algo_options = HAB_DIG_ALGO_TYPES
+    elif secboot_tech == "ahab":
+        key_options = AHAB_CRYPTO_TYPES
+        dig_algo_options = AHAB_DIG_ALGO_TYPES
+    else:
+        raise InvalidArgumentError("Unsupported Secure Boot technology. Aborting.")
 
     subparser.add_argument(
         "--cst-dir", dest="cst_dir",
@@ -310,11 +332,11 @@ def init_parser(subparsers):
         required=True)
 
     subparser.add_argument(
-        "--cst-crypto", dest="cst_crypto", choices=CST_CRYPTO_TYPES,
-        default=CST_CRYPTO_TYPES[0],
+        "--cst-crypto", dest="cst_crypto", choices=key_options,
+        default=key_options[0],
         help=("Type of cryptographic keys being used. "
-              f"Allowed values: {', '.join(CST_CRYPTO_TYPES)}. "
-              f"(default: {CST_CRYPTO_TYPES[0]})"))
+              f"Allowed values: {', '.join(key_options)}. "
+              f"(default: {key_options[0]})"))
 
     subparser.add_argument(
         "--cst-key-size", dest="cst_key_size",
@@ -330,10 +352,10 @@ def init_parser(subparsers):
               f"(default: {CST_DEFAULT_KEY_EXP})"))
 
     subparser.add_argument(
-        "--cst-dig-algo", dest="cst_dig_algo", choices=CST_DIG_ALGO_TYPES,
-        default=CST_DIG_ALGO_TYPES[0],
+        "--cst-dig-algo", dest="cst_dig_algo", choices=dig_algo_options,
+        default=dig_algo_options[0],
         help=("Digest algorithm as entered into the CST tool. "
-              f"(default: {CST_DIG_ALGO_TYPES[0]})"))
+              f"(default: {dig_algo_options[0]})"))
 
     subparser.add_argument(
         "--cst-srk-index", dest="cst_srk_index",
@@ -359,6 +381,34 @@ def init_parser(subparsers):
         default=False, action="store_true",
         help="Enable this if the CA flag was *not* set when generating the SRK certificates.")
 
+
+def init_parser(subparsers):
+    """Initialize argument parser."""
+
+    parser = subparsers.add_parser(
+        "secboot",
+        help=("Sign different components of an unpacked Torizon OS image in "
+              "Toradex Easy Installer format."),
+        allow_abbrev=False)
+
+    subparsers = parser.add_subparsers(title='Commands', required=True, dest='cmd')
+
+    # secboot sign-bootloader-hab
+    subparser = subparsers.add_parser(
+        "sign-bootloader-hab",
+        help="Sign bootloader components for images targeting devices based on NXP HAB.",
+        description=(
+            "Sign bootloader components (SPL, DDR Firmware, U-Boot FIT image) for i.MX-based "
+            "modules compatible with HAB. The signing is performed using the Code Signing Tool "
+            "(CST) from NXP. The CST directory is specified with the --cst-dir argument. Keys "
+            "and certificates (in PEM format, with the .pem extension), SRK table and E-fuse "
+            "hash binaries have to be generated beforehand by following the NXP documentation."
+        ),
+        epilog=("Currently supported machines: "
+                f"{', '.join(secboot.HAB_SIGNING_SUPPORTED_MACHINES)}"))
+
+    add_cst_arguments(subparser, "hab")
+
     subparser.add_argument(
         "--kernel-key", dest="kernel_key",
         help=("If specified, this switch causes the U-Boot DTB and its Control DTBs to be "
@@ -377,6 +427,42 @@ def init_parser(subparsers):
               "(default: working directory)"))
 
     subparser.set_defaults(func=do_sign_bootloader_hab)
+
+    # secboot sign-bootloader-ahab
+    subparser = subparsers.add_parser(
+        "sign-bootloader-ahab",
+        help="Sign bootloader components for images targeting devices based on NXP AHAB.",
+        description=(
+            "Sign the bootloader container for i.MX-based modules compatible with AHAB. The "
+            "signing is performed using the Code Signing Tool (CST) from NXP. The CST directory "
+            "is specified with the --cst-dir argument. Keys and certificates (in PEM format, with "
+            "the .pem extension), SRK table and E-fuse hash binaries have to be generated "
+            "beforehand by following the NXP documentation."
+        ),
+        epilog=("Currently supported machines: "
+                f"{', '.join(secboot.AHAB_SIGNING_SUPPORTED_MACHINES)}"))
+
+    add_cst_arguments(subparser, "ahab")
+
+    subparser.add_argument(
+        "--kernel-key", dest="kernel_key", required=True,
+        help=("This switch causes the U-Boot DTB to be updated with the specified (PUBLIC) "
+              "key before the bootloader is signed, so that the bootloader can verify the "
+              "kernel. The string passed to the switch should have the form "
+              "'name=<NAME>;algo=<ALGO>' where <NAME> is the key name and <ALGO> is a "
+              "comma-separated pair of the hashing and crypto algorithms used to sign the "
+              "kernel (e.g. 'name=prod;algo=sha256,rsa2048'). If <ALGO> is not provided, it "
+              f"defaults to '{KERNEL_KEY_DEFAULT_ALGO}'."))
+
+    subparser.add_argument(
+        "--kernel-key-dir", dest="kernel_key_dir",
+        metavar="KERNEL_KEY_DIR",
+        help=("Kernel key directory path. This directory must contain a certificate key file "
+              "named <NAME>.crt holding the PUBLIC key, and a PRIVATE key file named "
+              "<NAME>.key (both in PEM format), where <NAME> is specified through the "
+              "--kernel-key switch. (default: working directory)"))
+
+    subparser.set_defaults(func=do_sign_bootloader_ahab)
 
     # secboot sign-bootloader-k3
     subparser = subparsers.add_parser(

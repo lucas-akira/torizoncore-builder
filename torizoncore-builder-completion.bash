@@ -317,6 +317,7 @@ _TCBCOMP_ARGS_PLATFORM_PUSH_BOOTLOADER="
 
 _TCBCOMP_ARGS_SECBOOT="
     --help
+    sign-bootloader-ahab
     sign-bootloader-hab
     sign-bootloader-k3
     sign-kernel
@@ -351,11 +352,22 @@ _TCBCOMP_ARGS_SECBOOT_TARGET_DEVICE="
     hs-se
 "
 
-_TCBCOMP_ARGS_SECBOOT_CST_CRYPTO="
+_TCBCOMP_ARGS_SECBOOT_AHAB_CST_CRYPTO="
     rsa
     ecdsa
 "
-_TCBCOMP_ARGS_SECBOOT_CST_DIG_ALGO="
+
+_TCBCOMP_ARGS_SECBOOT_AHAB_CST_DIG_ALGO="
+    sha256
+    sha384
+    sha512
+"
+
+_TCBCOMP_ARGS_SECBOOT_HAB_CST_CRYPTO="
+    rsa
+    ecdsa
+"
+_TCBCOMP_ARGS_SECBOOT_HAB_CST_DIG_ALGO="
     sha256
 "
 _TCBCOMP_ARGS_SECBOOT_CST_SRK_INDEX="
@@ -1348,12 +1360,46 @@ _tcbcomp_secboot_sign_bootloader_hab() {
             _tcbcomp_helper_filter_dirs
             ;;
         --cst-crypto)
-            _tcbcomp_helper_static_options "${_TCBCOMP_ARGS_SECBOOT_CST_CRYPTO}"
+            _tcbcomp_helper_static_options "${_TCBCOMP_ARGS_SECBOOT_HAB_CST_CRYPTO}"
             ;;
         --cst-key-size|--cst-key-exp)
             ;;
         --cst-dig-algo)
-            _tcbcomp_helper_static_options "${_TCBCOMP_ARGS_SECBOOT_CST_DIG_ALGO}"
+            _tcbcomp_helper_static_options "${_TCBCOMP_ARGS_SECBOOT_HAB_CST_DIG_ALGO}"
+            ;;
+        --cst-srk-index)
+            _tcbcomp_helper_static_options "${_TCBCOMP_ARGS_SECBOOT_CST_SRK_INDEX}"
+            ;;
+        --cst-srk-table|--cst-srk-fuse)
+            _tcbcomp_helper_filter_files_and_dirs "*.bin"
+            ;;
+        --kernel-key)
+            _tcbcomp_helper_static_options "${_TCBCOMP_ARGS_DEF_KERNEL_KEY}"
+            ;;
+        --kernel-key-dir)
+            _tcbcomp_helper_filter_dirs
+            ;;
+        *)
+            _tcbcomp_helper_static_options "${_TCBCOMP_ARGS_SECBOOT_SIGN_BOOTLOADER_HAB}"
+            ;;
+    esac
+}
+
+# 'secboot sign-bootloader-ahab' command
+_tcbcomp_secboot_sign_bootloader_ahab() {
+    local prev="${COMP_WORDS[COMP_CWORD-1]}"
+
+    case "${prev}" in
+        --cst-dir)
+            _tcbcomp_helper_filter_dirs
+            ;;
+        --cst-crypto)
+            _tcbcomp_helper_static_options "${_TCBCOMP_ARGS_SECBOOT_AHAB_CST_CRYPTO}"
+            ;;
+        --cst-key-size|--cst-key-exp)
+            ;;
+        --cst-dig-algo)
+            _tcbcomp_helper_static_options "${_TCBCOMP_ARGS_SECBOOT_AHAB_CST_DIG_ALGO}"
             ;;
         --cst-srk-index)
             _tcbcomp_helper_static_options "${_TCBCOMP_ARGS_SECBOOT_CST_SRK_INDEX}"
@@ -1424,6 +1470,9 @@ _tcbcomp_secboot() {
     local cmd=$(_tcbcomp_helper_find_subcmd "secboot" "${_TCBCOMP_ARGS_SECBOOT}")
 
     case "${cmd}" in
+        sign-bootloader-ahab)
+            _tcbcomp_secboot_sign_bootloader_ahab
+            ;;
         sign-bootloader-hab)
             _tcbcomp_secboot_sign_bootloader_hab
             ;;
